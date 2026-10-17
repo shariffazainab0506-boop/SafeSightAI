@@ -129,35 +129,34 @@ def insert_incidents(incidents_list):
         raise HTTPException(status_code=500, detail=f"Database connection error: {e}")
 
     try:
+        rows = [
+            (
+                inc["timestamp"],
+                inc["event"],
+                inc["zone"],
+                inc["confidence"],
+                inc["source"],
+            )
+            for inc in incidents_list
+        ]
+
         if engine == "postgres":
+            from psycopg2.extras import execute_values
             with conn.cursor() as cur:
-                for inc in incidents_list:
-                    cur.execute(
-                        """INSERT INTO incidents (timestamp, event, zone, confidence, source)
-                           VALUES (%s, %s, %s, %s, %s)""",
-                        (
-                            inc["timestamp"],
-                            inc["event"],
-                            inc["zone"],
-                            inc["confidence"],
-                            inc["source"],
-                        ),
-                    )
+                execute_values(
+                    cur,
+                    """INSERT INTO incidents (timestamp, event, zone, confidence, source)
+                       VALUES %s""",
+                    rows,
+                )
             conn.commit()
         else:
             with conn:
-                for inc in incidents_list:
-                    conn.execute(
-                        """INSERT INTO incidents (timestamp, event, zone, confidence, source)
-                           VALUES (?, ?, ?, ?, ?)""",
-                        (
-                            inc["timestamp"],
-                            inc["event"],
-                            inc["zone"],
-                            inc["confidence"],
-                            inc["source"],
-                        ),
-                    )
+                conn.executemany(
+                    """INSERT INTO incidents (timestamp, event, zone, confidence, source)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    rows,
+                )
     finally:
         conn.close()
 

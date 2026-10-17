@@ -1,4 +1,3 @@
-
 import os
 import sqlite3
 import tempfile
@@ -13,12 +12,158 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "safesight.db")
 MODEL_PATH = os.path.join(BASE_DIR, "yolov8n.pt")
 
+# Database Configuration:
+# When DATABASE_URL is set (e.g. Supabase PostgreSQL in production on Render),
+# the app uses PostgreSQL. If DATABASE_URL is omitted or blank, it falls back
+# to local SQLite (safesight.db).
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+IS_POSTGRES = bool(DATABASE_URL and DATABASE_URL.startswith(("postgres://", "postgresql://")))
+if IS_POSTGRES and DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+
+def get_db_connection():
+    if IS_POSTGRES:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = psycopg2.connect(DATABASE_URL)
+        return conn, "postgres"
+    else:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        return conn, "sqlite"
+
+
+def init_db():
+    conn, engine = get_db_connection()
+    try:
+        if engine == "postgres":
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS incidents (
+                        id SERIAL PRIMARY KEY,
+                        timestamp TEXT NOT NULL,
+                        event TEXT NOT NULL,
+                        zone TEXT NOT NULL,
+                        confidence REAL NOT NULL,
+                        source TEXT NOT NULL
+                    )
+                """)
+            conn.commit()
+        else:
+            with conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS incidents (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp TEXT NOT NULL,
+                        event TEXT NOT NULL,
+                        zone TEXT NOT NULL,
+                        confidence REAL NOT NULL,
+                        source TEXT NOT NULL
+                    )
+                """)
+    finally:
+        conn.close()
+
+
+def fetch_incidents(limit: int = 100):
+    conn, engine = get_db_connection()
+    try:
+        if engine == "postgres":
+            from psycopg2.extras import RealDictCursor
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT id, timestamp, event, zone, confidence, source FROM incidents ORDER BY id DESC LIMIT %s",
+                    (limit,),
+                )
+                return [dict(row) for row in cur.fetchall()]
+        else:
+            with conn:
+                rows = conn.execute(
+                    "SELECT * FROM incidents ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def delete_all_incidents():
+    conn, engine = get_db_connection()
+    try:
+        if engine == "postgres":
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM incidents")
+            conn.commit()
+        else:
+            with conn:
+                conn.execute("DELETE FROM incidents")
+    finally:
+        conn.close()
+
+
+def insert_incidents(incidents_list):
+    if not incidents_list:
+        return
+    conn, engine = get_db_connection()
+    try:
+        if engine == "postgres":
+            with conn.cursor() as cur:
+                for inc in incidents_list:
+                    cur.execute(
+                        """INSERT INTO incidents (timestamp, event, zone, confidence, source)
+                           VALUES (%s, %s, %s, %s, %s)""",
+                        (
+                            inc["timestamp"],
+                            inc["event"],
+                            inc["zone"],
+                            inc["confidence"],
+                            inc["source"],
+                        ),
+                    )
+            conn.commit()
+        else:
+            with conn:
+                for inc in incidents_list:
+                    conn.execute(
+                        """INSERT INTO incidents (timestamp, event, zone, confidence, source)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (
+                            inc["timestamp"],
+                            inc["event"],
+                            inc["zone"],
+                            inc["confidence"],
+                            inc["source"],
+                        ),
+                    )
+    finally:
+        conn.close()
+
+
+# Initialize database on startup
+init_db()
+
 app = FastAPI(title="SafeSight AI")
+
+# CORS Configuration:
+# Allows local development URLs as well as production frontend URLs passed via FRONTEND_URL.
+raw_origins = os.getenv("FRONTEND_URL", "").strip()
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+if raw_origins:
+    for origin in raw_origins.split(","):
+        cleaned = origin.strip().rstrip("/")
+        if cleaned and cleaned not in allowed_origins:
+            allowed_origins.append(cleaned)
+
+allow_all = "*" in allowed_origins or os.getenv("ALLOW_ALL_CORS", "").lower() == "true"
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True,
+    allow_origins=["*"] if allow_all else allowed_origins,
+    allow_credentials=not allow_all,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -26,33 +171,13 @@ app.add_middleware(
 model = None
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    with get_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS incidents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                event TEXT NOT NULL,
-                zone TEXT NOT NULL,
-                confidence REAL NOT NULL,
-                source TEXT NOT NULL
-            )
-        """)
-
-
-init_db()
-
-
 def get_model():
     global model
     if model is None:
-        model = YOLO(MODEL_PATH)
+        if os.path.exists(MODEL_PATH):
+            model = YOLO(MODEL_PATH)
+        else:
+            model = YOLO("yolov8n.pt")
     return model
 
 
@@ -63,22 +188,21 @@ def home():
 
 @app.get("/api/health")
 def health():
-    return {"status": "healthy", "project": "SafeSight AI"}
+    return {
+        "status": "healthy",
+        "project": "SafeSight AI",
+        "database": "postgresql" if IS_POSTGRES else "sqlite",
+    }
 
 
 @app.get("/api/incidents")
 def list_incidents():
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM incidents ORDER BY id DESC LIMIT 100"
-        ).fetchall()
-    return [dict(row) for row in rows]
+    return fetch_incidents(100)
 
 
 @app.delete("/api/incidents")
 def clear_incidents():
-    with get_db() as conn:
-        conn.execute("DELETE FROM incidents")
+    delete_all_incidents()
     return {"message": "Incident history cleared"}
 
 
@@ -88,7 +212,7 @@ async def detect_video(file: UploadFile = File(...)):
     if not filename.endswith((".mp4", ".avi", ".mov", ".mkv")):
         raise HTTPException(
             status_code=400,
-            detail="Upload an MP4, AVI, MOV or MKV video."
+            detail="Upload an MP4, AVI, MOV or MKV video.",
         )
 
     suffix = os.path.splitext(filename)[1]
@@ -115,7 +239,7 @@ async def detect_video(file: UploadFile = File(...)):
         if not cap.isOpened():
             raise HTTPException(
                 status_code=400,
-                detail="Could not read this video. Try another MP4 file."
+                detail="Could not read this video. Try another MP4 file.",
             )
 
         frame_number = 0
@@ -176,28 +300,13 @@ async def detect_video(file: UploadFile = File(...)):
         if frames_checked == 0:
             raise HTTPException(
                 status_code=400,
-                detail="No frames could be processed from this video."
+                detail="No frames could be processed from this video.",
             )
 
         cap.release()
         cap = None
 
-        # Store at most one incident per processed frame, so repeated
-        # detections are possible in this prototype.
-        with get_db() as conn:
-            for incident in new_incidents:
-                conn.execute(
-                    """INSERT INTO incidents
-                    (timestamp, event, zone, confidence, source)
-                    VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        incident["timestamp"],
-                        incident["event"],
-                        incident["zone"],
-                        incident["confidence"],
-                        incident["source"],
-                    ),
-                )
+        insert_incidents(new_incidents)
 
         return {
             "message": "Video analysis complete",

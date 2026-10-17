@@ -35,7 +35,12 @@ def get_db_connection():
 
 
 def init_db():
-    conn, engine = get_db_connection()
+    try:
+        conn, engine = get_db_connection()
+    except Exception as e:
+        print(f"[SafeSight Warning] Database connection failed on startup: {e}")
+        return False
+
     try:
         if engine == "postgres":
             with conn.cursor() as cur:
@@ -62,12 +67,20 @@ def init_db():
                         source TEXT NOT NULL
                     )
                 """)
+        return True
+    except Exception as e:
+        print(f"[SafeSight Warning] Table initialization failed: {e}")
+        return False
     finally:
         conn.close()
 
 
 def fetch_incidents(limit: int = 100):
-    conn, engine = get_db_connection()
+    try:
+        conn, engine = get_db_connection()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database connection error: {e}")
+
     try:
         if engine == "postgres":
             from psycopg2.extras import RealDictCursor
@@ -89,7 +102,11 @@ def fetch_incidents(limit: int = 100):
 
 
 def delete_all_incidents():
-    conn, engine = get_db_connection()
+    try:
+        conn, engine = get_db_connection()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database connection error: {e}")
+
     try:
         if engine == "postgres":
             with conn.cursor() as cur:
@@ -105,7 +122,11 @@ def delete_all_incidents():
 def insert_incidents(incidents_list):
     if not incidents_list:
         return
-    conn, engine = get_db_connection()
+    try:
+        conn, engine = get_db_connection()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database connection error: {e}")
+
     try:
         if engine == "postgres":
             with conn.cursor() as cur:
@@ -146,7 +167,7 @@ init_db()
 app = FastAPI(title="SafeSight AI")
 
 # CORS Configuration:
-# Allows local development URLs as well as production frontend URLs passed via FRONTEND_URL.
+# Supports local development, custom FRONTEND_URL, and Vercel domains.
 raw_origins = os.getenv("FRONTEND_URL", "").strip()
 allowed_origins = [
     "http://localhost:5173",
@@ -163,6 +184,7 @@ allow_all = "*" in allowed_origins or os.getenv("ALLOW_ALL_CORS", "").lower() ==
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if allow_all else allowed_origins,
+    allow_origin_regex=None if allow_all else r"https:\/\/.*\.vercel\.app",
     allow_credentials=not allow_all,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -188,10 +210,22 @@ def home():
 
 @app.get("/api/health")
 def health():
+    db_ok = True
+    db_err = None
+    engine = "postgresql" if IS_POSTGRES else "sqlite"
+    try:
+        conn, _ = get_db_connection()
+        conn.close()
+    except Exception as e:
+        db_ok = False
+        db_err = str(e)
+
     return {
-        "status": "healthy",
+        "status": "healthy" if db_ok else "degraded",
         "project": "SafeSight AI",
-        "database": "postgresql" if IS_POSTGRES else "sqlite",
+        "database": engine,
+        "database_connected": db_ok,
+        "database_error": db_err,
     }
 
 
@@ -220,18 +254,30 @@ async def detect_video(file: UploadFile = File(...)):
     cap = None
 
     try:
-        # Limit uploads to 100 MB.
-        content = await file.read(100 * 1024 * 1024 + 1)
-        if len(content) > 100 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Video must be 100 MB or smaller.")
-        if not content:
-            raise HTTPException(status_code=400, detail="The uploaded video is empty.")
+        # Stream upload in 1 MB chunks to prevent buffering large videos into RAM.
+        MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
+        CHUNK_SIZE = 1024 * 1024  # 1 MB chunk
+        total_bytes = 0
 
-        with tempfile.NamedTemporaryFile(
-            delete=False, suffix=suffix
-        ) as temp:
-            temp.write(content)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp:
             temp_path = temp.name
+            while True:
+                chunk = await file.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Video must be 100 MB or smaller.",
+                    )
+                temp.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded video is empty.",
+            )
 
         detector = get_model()
         cap = cv2.VideoCapture(temp_path)

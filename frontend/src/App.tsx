@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import "./App.css";
 
@@ -17,9 +16,12 @@ type Incident = {
 
 function App() {
   const [backend, setBackend] = useState("Checking...");
+  const [dbEngine, setDbEngine] = useState<string>("database");
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
+  const [messageType, setMessageType] = useState<"info" | "success" | "error" | "">("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [framesChecked, setFramesChecked] = useState<number | null>(null);
   const [peopleDetected, setPeopleDetected] = useState<number | null>(null);
   const [zoneEvents, setZoneEvents] = useState<number | null>(null);
@@ -31,6 +33,7 @@ function App() {
       const data = await response.json();
       setIncidents(data);
     } catch {
+      setMessageType("error");
       setMessage("Could not load incidents. Check that the backend is running.");
     }
   }
@@ -41,20 +44,68 @@ function App() {
         if (!response.ok) throw new Error("Backend unavailable");
         return response.json();
       })
-      .then((data) =>
-        setBackend(data.status === "healthy" ? "Connected" : "Unavailable")
-      )
+      .then((data) => {
+        setBackend(data.status === "healthy" ? "Connected" : "Unavailable");
+        if (data.database) {
+          setDbEngine(data.database === "postgresql" ? "PostgreSQL" : "SQLite");
+        }
+      })
       .catch(() => setBackend("Offline"));
 
     loadIncidents();
   }, []);
 
-  async function handleVideo(event: React.ChangeEvent<HTMLInputElement>) {
+  async function handleFileSelect(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
 
+    // Reset native input so choosing the same file again still fires onChange
+    event.target.value = "";
+
+    // 1. Client-side File Size Validation (100 MB max)
+    const MAX_SIZE_MB = 100;
+    if (file.size > MAX_SIZE_MB * 1024 * 1024) {
+      setMessageType("error");
+      setMessage(
+        `Selected video is ${(file.size / (1024 * 1024)).toFixed(1)} MB. The maximum upload size is ${MAX_SIZE_MB} MB. Please choose a smaller or lower-resolution video clip.`
+      );
+      setSelectedFile(null);
+      return;
+    }
+
+    if (file.size === 0) {
+      setMessageType("error");
+      setMessage("The selected video file is empty (0 bytes). Please choose a valid video.");
+      setSelectedFile(null);
+      return;
+    }
+
+    // 2. Client-side File Format Validation (supporting desktop and mobile extensions/MIME)
+    const validExtensions = [".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v", ".3gp"];
+    const fileName = (file.name || "").toLowerCase();
+    const hasValidExt = validExtensions.some((ext) => fileName.endsWith(ext));
+    const hasValidMime = file.type.startsWith("video/") || file.type === "";
+
+    if (!hasValidExt && !hasValidMime) {
+      setMessageType("error");
+      setMessage(
+        "Unsupported video format. Please select an MP4, MOV, WebM, AVI, or MKV video recording."
+      );
+      setSelectedFile(null);
+      return;
+    }
+
+    setSelectedFile(file);
+    await uploadAndAnalyze(file);
+  }
+
+  async function uploadAndAnalyze(file: File) {
     setLoading(true);
-    setMessage("Analyzing video. Please wait...");
+    setMessageType("info");
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    setMessage(
+      `Uploading & analyzing "${file.name}" (${sizeMb} MB)... SafeSight AI is evaluating keyframes.`
+    );
     setFramesChecked(null);
     setPeopleDetected(null);
     setZoneEvents(null);
@@ -63,7 +114,8 @@ function App() {
     formData.append("file", file);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 90000);
+    // 120-second timeout to accommodate mobile network upload latency
+    const timeoutId = setTimeout(() => controller.abort(), 120000);
 
     try {
       const response = await fetch(`${API}/api/detect-video`, {
@@ -78,24 +130,28 @@ function App() {
         data = await response.json();
       } catch {
         throw new Error(
-          `Server returned status ${response.status}. The video may have exceeded hosting processing limits.`
+          `Server returned HTTP ${response.status}. The upload may have been interrupted or exceeded cloud memory limits.`
         );
       }
 
       if (!response.ok) {
-        throw new Error(data.detail || "Video analysis failed");
+        throw new Error(data.detail || "Video analysis failed on server.");
       }
 
       setFramesChecked(data.frames_checked);
       setPeopleDetected(data.person_detections);
       setZoneEvents(data.restricted_zone_events);
-      setMessage("Video analysis completed successfully.");
+      setMessageType("success");
+      setMessage(
+        `Analysis complete! Scanned ${data.frames_checked} keyframes: ${data.person_detections} people detected, ${data.restricted_zone_events} safety zone event(s) recorded.`
+      );
       await loadIncidents();
     } catch (error) {
       clearTimeout(timeoutId);
+      setMessageType("error");
       if (error instanceof DOMException && error.name === "AbortError") {
         setMessage(
-          "Video analysis timed out. Try uploading a shorter video clip (under 15-20 seconds)."
+          "Upload or analysis timed out. On mobile data, try a shorter or compressed video clip (under 25 MB) or connect to Wi-Fi."
         );
       } else {
         setMessage(
@@ -104,19 +160,22 @@ function App() {
       }
     } finally {
       setLoading(false);
-      event.target.value = "";
     }
   }
 
   return (
     <div className="app">
       <aside className="sidebar">
-        <h2>🛡 SafeSight AI</h2>
-        <p>WORKPLACE SAFETY</p>
-        <div className="nav active">▦ Overview</div>
-        <div className="nav">◉ Zone Monitoring</div>
-        <div className="nav">▤ Incident Reports</div>
-        <div className="nav">▥ Analytics</div>
+        <div className="sidebar-brand">
+          <h2>🛡 SafeSight AI</h2>
+          <p className="sidebar-tag">WORKPLACE SAFETY</p>
+        </div>
+        <nav className="sidebar-nav">
+          <div className="nav active">▦ Overview</div>
+          <div className="nav">◉ Zone Monitoring</div>
+          <div className="nav">▤ Incident Reports</div>
+          <div className="nav">▥ Analytics</div>
+        </nav>
         <div className="system">
           BACKEND STATUS<br />
           <strong>{backend}</strong>
@@ -125,7 +184,7 @@ function App() {
 
       <main className="content">
         <header className="topbar">
-          <span>SAFETY INTELLIGENCE / Overview</span>
+          <span className="breadcrumb">SAFETY INTELLIGENCE / Overview</span>
           <span className="live">
             ● {backend === "Connected" ? "SYSTEM ONLINE" : "CHECK SYSTEM"}
           </span>
@@ -140,7 +199,7 @@ function App() {
           <article className="stat">
             <p>Saved Incidents</p>
             <h2>{incidents.length}</h2>
-            <small>Records in SQLite</small>
+            <small>Stored in {dbEngine}</small>
           </article>
           <article className="stat">
             <p>Zones Monitored</p>
@@ -150,35 +209,75 @@ function App() {
           <article className="stat">
             <p>People Detections</p>
             <h2>{peopleDetected ?? "—"}</h2>
-            <small>From latest video analysis</small>
+            <small>From latest analysis</small>
           </article>
           <article className="stat">
             <p>Backend</p>
             <h2 className="green">{backend}</h2>
-            <small>FastAPI connection</small>
+            <small>FastAPI + YOLOv8n</small>
           </article>
         </section>
 
         <section className="panel">
           <h2>Video Safety Analysis</h2>
-          <p>Select a short video containing people to analyze it.</p>
-          <label className="upload">
-            {loading ? "Analyzing video..." : "Choose video and run AI detection"}
-            <input
-              type="file"
-              accept="video/mp4,video/avi,video/quicktime,video/x-matroska,.mkv"
-              onChange={handleVideo}
-              disabled={loading}
-            />
-          </label>
+          <p>Select or record a video on mobile or desktop to run AI restricted-zone detection.</p>
 
-          {message && <p role="status">{message}</p>}
+          <div className="upload-container">
+            <input
+              id="video-upload-input"
+              type="file"
+              accept="video/*,.mp4,.mov,.webm,.avi,.mkv,.m4v,.3gp"
+              onChange={handleFileSelect}
+              disabled={loading}
+              className="file-input-hidden"
+            />
+            <button
+              type="button"
+              className="upload-action-btn"
+              onClick={() => document.getElementById("video-upload-input")?.click()}
+              disabled={loading}
+            >
+              {loading ? (
+                <>
+                  <span className="spinner"></span>
+                  Analyzing video with AI...
+                </>
+              ) : (
+                <>📹 Choose or Record Video</>
+              )}
+            </button>
+            <p className="upload-hint">
+              Supports MP4, MOV (iPhone), WebM (Android), AVI, MKV (up to 100 MB). Any duration supported.
+            </p>
+            {selectedFile && !loading && (
+              <p className="selected-file-badge">
+                Selected: <strong>{selectedFile.name}</strong> ({(selectedFile.size / (1024 * 1024)).toFixed(1)} MB)
+              </p>
+            )}
+          </div>
+
+          {message && (
+            <div className={`status-banner ${messageType}`} role="status">
+              {message}
+            </div>
+          )}
 
           {framesChecked !== null && (
             <div className="analysis-results">
-              <p>Frames checked: <strong>{framesChecked}</strong></p>
-              <p>Person detections: <strong>{peopleDetected}</strong></p>
-              <p>Restricted-zone events: <strong>{zoneEvents}</strong></p>
+              <div className="result-metric">
+                <span className="metric-label">Frames Checked</span>
+                <span className="metric-val">{framesChecked}</span>
+              </div>
+              <div className="result-metric">
+                <span className="metric-label">Person Detections</span>
+                <span className="metric-val">{peopleDetected}</span>
+              </div>
+              <div className="result-metric">
+                <span className="metric-label">Restricted-Zone Events</span>
+                <span className={`metric-val ${zoneEvents && zoneEvents > 0 ? "warning" : "ok"}`}>
+                  {zoneEvents}
+                </span>
+              </div>
             </div>
           )}
         </section>

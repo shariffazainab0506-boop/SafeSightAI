@@ -246,7 +246,7 @@ def health():
         "database": engine,
         "database_connected": db_ok,
         "database_error": db_err,
-        "version": "v1.2-optimized",
+        "version": "v1.3-mobile-ready",
         "model_loaded": bool(model is not None),
     }
 
@@ -268,38 +268,43 @@ def process_video_sync(temp_path: str, filename: str) -> dict:
     if not cap.isOpened():
         raise HTTPException(
             status_code=400,
-            detail="Could not read this video. Try another MP4 file.",
+            detail="Could not read this video. Please ensure the file is a valid video recording.",
         )
 
     try:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        target_samples = 6
+
+        # Determine sampling step
+        if total_frames > target_samples:
+            step = max(1, total_frames // target_samples)
+        elif total_frames > 0:
+            step = 1
+        else:
+            # Variable or streaming frame count (common in mobile WebM/MOV recordings):
+            # Sample roughly every 15 frames (~0.5s at 30fps)
+            step = 15
+
         detector = get_model()
+        frame_idx = 0
         frames_checked = 0
         people_found = 0
         new_incidents = []
+        max_search_frames = 1800  # Cap search at 1800 frames (~60s at 30fps) to prevent timeouts
 
-        # Cloud free-tier optimization:
-        # On Render's shared 0.1 vCPU, deep learning inference on CPU must finish
-        # well within Cloudflare proxy timeouts (<15s).
-        # We sample up to 6 evenly distributed keyframes across the video using fast seeks.
-        if total_frames > 0:
-            num_samples = min(6, total_frames)
-            if num_samples <= 1:
-                target_indices = [0]
-            else:
-                target_indices = [int(i * (total_frames - 1) / (num_samples - 1)) for i in range(num_samples)]
-            target_indices = sorted(list(set(target_indices)))
-
-            for f_idx in target_indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        # Fast sequential scanning using cap.grab() (10-20x faster than full frame decode)
+        # Avoids VFR seek failures and supports iPhone MOV, Android WebM, MP4, etc.
+        while frame_idx < max_search_frames and frames_checked < target_samples:
+            if frame_idx % step == 0:
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    continue
+                    break
 
                 frames_checked += 1
                 height, width = frame.shape[:2]
 
-                # Demo restricted zone: rectangle in the middle-right of frame.
+                # Proportional demo restricted zone: middle-right of frame
+                # Works consistently across landscape and portrait/vertical mobile recordings
                 zone_x1, zone_y1 = int(width * 0.40), int(height * 0.20)
                 zone_x2, zone_y2 = int(width * 0.75), int(height * 0.85)
 
@@ -331,53 +336,17 @@ def process_video_sync(temp_path: str, filename: str) -> dict:
                                 "source": filename or "uploaded video",
                             }
                             new_incidents.append(incident)
-        else:
-            # Fallback if frame count is unavailable from container headers
-            frame_idx = 0
-            while frames_checked < 6:
-                ok, frame = cap.read()
-                if not ok or frame is None:
+            else:
+                ok = cap.grab()
+                if not ok:
                     break
-                if frame_idx % 15 == 0:
-                    frames_checked += 1
-                    height, width = frame.shape[:2]
 
-                    zone_x1, zone_y1 = int(width * 0.40), int(height * 0.20)
-                    zone_x2, zone_y2 = int(width * 0.75), int(height * 0.85)
-
-                    results = detector.predict(
-                        frame, classes=[0], conf=0.35, imgsz=256, verbose=False
-                    )
-
-                    for result in results:
-                        if result.boxes is None:
-                            continue
-                        for box in result.boxes:
-                            people_found += 1
-                            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                            confidence = float(box.conf[0])
-
-                            person_x = (x1 + x2) // 2
-                            person_y = y2
-
-                            if (
-                                zone_x1 <= person_x <= zone_x2
-                                and zone_y1 <= person_y <= zone_y2
-                            ):
-                                incident = {
-                                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                                    "event": "Person detected in restricted zone",
-                                    "zone": "Restricted Zone A",
-                                    "confidence": round(confidence, 3),
-                                    "source": filename or "uploaded video",
-                                }
-                                new_incidents.append(incident)
-                frame_idx += 1
+            frame_idx += 1
 
         if frames_checked == 0:
             raise HTTPException(
                 status_code=400,
-                detail="No frames could be processed from this video.",
+                detail="Could not decode video frames. Please ensure the video is not corrupted or try another recording.",
             )
 
         insert_incidents(new_incidents)
@@ -394,16 +363,38 @@ def process_video_sync(temp_path: str, filename: str) -> dict:
         cap.release()
 
 
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".3gp"}
+MIME_TO_EXTENSION = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/avi": ".avi",
+    "video/x-msvideo": ".avi",
+    "video/3gpp": ".3gp",
+    "video/x-m4v": ".m4v",
+}
+
+
 @app.post("/api/detect-video")
 async def detect_video(file: UploadFile = File(...)):
-    filename = (file.filename or "").lower()
-    if not filename.endswith((".mp4", ".avi", ".mov", ".mkv")):
+    raw_filename = (file.filename or "").strip()
+    raw_ext = os.path.splitext(raw_filename.lower())[1]
+    content_type = (file.content_type or "").lower().split(";")[0].strip()
+
+    # Determine suffix and validate format for both desktop and mobile file pickers
+    if raw_ext in ALLOWED_VIDEO_EXTENSIONS:
+        suffix = raw_ext
+    elif content_type in MIME_TO_EXTENSION:
+        suffix = MIME_TO_EXTENSION[content_type]
+    elif content_type.startswith("video/"):
+        suffix = ".mp4"
+    else:
         raise HTTPException(
             status_code=400,
-            detail="Upload an MP4, AVI, MOV or MKV video.",
+            detail="Please upload a supported video file (MP4, MOV, WebM, AVI, or MKV).",
         )
 
-    suffix = os.path.splitext(filename)[1]
     temp_path = None
 
     try:
@@ -422,7 +413,7 @@ async def detect_video(file: UploadFile = File(...)):
                 if total_bytes > MAX_FILE_SIZE:
                     raise HTTPException(
                         status_code=413,
-                        detail="Video must be 100 MB or smaller.",
+                        detail="Video must be 100 MB or smaller. Try a shorter or lower-resolution clip.",
                     )
                 temp.write(chunk)
 
@@ -432,8 +423,10 @@ async def detect_video(file: UploadFile = File(...)):
                 detail="The uploaded video is empty.",
             )
 
+        display_name = raw_filename if raw_filename and raw_filename != "blob" else f"mobile_video{suffix}"
+
         # Offload CPU-heavy inference to a threadpool so the main asyncio event loop never blocks
-        result = await run_in_threadpool(process_video_sync, temp_path, file.filename or "video")
+        result = await run_in_threadpool(process_video_sync, temp_path, display_name)
         return result
 
     finally:

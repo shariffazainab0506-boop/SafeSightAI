@@ -210,11 +210,14 @@ def get_model():
 @app.on_event("startup")
 def startup_event():
     init_db()
-    # Preload YOLO model into memory so the first request doesn't suffer cold-load delay
+    # Preload YOLO model and warm up into memory so the first request doesn't suffer cold-load delay
     try:
         import torch
         torch.set_num_threads(1)
-        get_model()
+        m = get_model()
+        # Warmup single dummy inference to initialize weights and graph
+        import numpy as np
+        m.predict(np.zeros((64, 64, 3), dtype=np.uint8), classes=[0], conf=0.35, imgsz=256, verbose=False)
         print("[SafeSight] Model preloaded and single-thread execution configured.")
     except Exception as e:
         print(f"[SafeSight Warning] Startup model preload failed: {e}")
@@ -243,6 +246,8 @@ def health():
         "database": engine,
         "database_connected": db_ok,
         "database_error": db_err,
+        "version": "v1.2-optimized",
+        "model_loaded": bool(model is not None),
     }
 
 
@@ -268,21 +273,29 @@ def process_video_sync(temp_path: str, filename: str) -> dict:
 
     try:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-        target_samples = 25  # Check up to 25 evenly spaced frames to guarantee response within 5-10s
-        step = max(1, total_frames // target_samples) if total_frames > target_samples else 1
-
         detector = get_model()
-        frame_idx = 0
         frames_checked = 0
         people_found = 0
         new_incidents = []
 
-        while True:
-            ok, frame = cap.read()
-            if not ok or frames_checked >= target_samples:
-                break
+        # Cloud free-tier optimization:
+        # On Render's shared 0.1 vCPU, deep learning inference on CPU must finish
+        # well within Cloudflare proxy timeouts (<15s).
+        # We sample up to 6 evenly distributed keyframes across the video using fast seeks.
+        if total_frames > 0:
+            num_samples = min(6, total_frames)
+            if num_samples <= 1:
+                target_indices = [0]
+            else:
+                target_indices = [int(i * (total_frames - 1) / (num_samples - 1)) for i in range(num_samples)]
+            target_indices = sorted(list(set(target_indices)))
 
-            if frame_idx % step == 0:
+            for f_idx in target_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+
                 frames_checked += 1
                 height, width = frame.shape[:2]
 
@@ -291,13 +304,12 @@ def process_video_sync(temp_path: str, filename: str) -> dict:
                 zone_x2, zone_y2 = int(width * 0.75), int(height * 0.85)
 
                 results = detector.predict(
-                    frame, classes=[0], conf=0.40, imgsz=320, verbose=False
+                    frame, classes=[0], conf=0.35, imgsz=256, verbose=False
                 )
 
                 for result in results:
                     if result.boxes is None:
                         continue
-
                     for box in result.boxes:
                         people_found += 1
                         x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
@@ -319,8 +331,48 @@ def process_video_sync(temp_path: str, filename: str) -> dict:
                                 "source": filename or "uploaded video",
                             }
                             new_incidents.append(incident)
+        else:
+            # Fallback if frame count is unavailable from container headers
+            frame_idx = 0
+            while frames_checked < 6:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if frame_idx % 15 == 0:
+                    frames_checked += 1
+                    height, width = frame.shape[:2]
 
-            frame_idx += 1
+                    zone_x1, zone_y1 = int(width * 0.40), int(height * 0.20)
+                    zone_x2, zone_y2 = int(width * 0.75), int(height * 0.85)
+
+                    results = detector.predict(
+                        frame, classes=[0], conf=0.35, imgsz=256, verbose=False
+                    )
+
+                    for result in results:
+                        if result.boxes is None:
+                            continue
+                        for box in result.boxes:
+                            people_found += 1
+                            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                            confidence = float(box.conf[0])
+
+                            person_x = (x1 + x2) // 2
+                            person_y = y2
+
+                            if (
+                                zone_x1 <= person_x <= zone_x2
+                                and zone_y1 <= person_y <= zone_y2
+                            ):
+                                incident = {
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    "event": "Person detected in restricted zone",
+                                    "zone": "Restricted Zone A",
+                                    "confidence": round(confidence, 3),
+                                    "source": filename or "uploaded video",
+                                }
+                                new_incidents.append(incident)
+                frame_idx += 1
 
         if frames_checked == 0:
             raise HTTPException(

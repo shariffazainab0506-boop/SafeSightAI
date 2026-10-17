@@ -1,4 +1,4 @@
-﻿backend/.venv/
+backend/.venv/
 frontend/node_modules/
 frontend/dist/
 backend/safesight.db
@@ -13,5 +13,3 @@ backend/safesight.db
 _backup_original/
 __pycache__/
 *.pyc
-
-backend/yolov8n.pt

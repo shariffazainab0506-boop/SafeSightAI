@@ -1,0 +1,17 @@
+﻿backend/.venv/
+frontend/node_modules/
+frontend/dist/
+backend/safesight.db
+*.db
+*.mp4
+*.avi
+*.mov
+*.mkv
+.env
+.env.*
+!.env.example
+_backup_original/
+__pycache__/
+*.pyc
+
+backend/yolov8n.pt

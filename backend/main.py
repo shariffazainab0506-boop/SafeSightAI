@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import cv2
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from ultralytics import YOLO
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +27,7 @@ def get_db_connection():
     if IS_POSTGRES:
         import psycopg2
         from psycopg2.extras import RealDictCursor
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
         return conn, "postgres"
     else:
         conn = sqlite3.connect(DB_PATH)
@@ -161,17 +162,15 @@ def insert_incidents(incidents_list):
         conn.close()
 
 
-# Initialize database on startup
-init_db()
-
 app = FastAPI(title="SafeSight AI")
 
 # CORS Configuration:
-# Supports local development, custom FRONTEND_URL, and Vercel domains.
+# Supports local development, custom FRONTEND_URL, and production Vercel domains.
 raw_origins = os.getenv("FRONTEND_URL", "").strip()
 allowed_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://safe-sight-ai-psi.vercel.app",
 ]
 if raw_origins:
     for origin in raw_origins.split(","):
@@ -196,11 +195,29 @@ model = None
 def get_model():
     global model
     if model is None:
+        try:
+            import torch
+            torch.set_num_threads(1)
+        except Exception:
+            pass
         if os.path.exists(MODEL_PATH):
             model = YOLO(MODEL_PATH)
         else:
             model = YOLO("yolov8n.pt")
     return model
+
+
+@app.on_event("startup")
+def startup_event():
+    init_db()
+    # Preload YOLO model into memory so the first request doesn't suffer cold-load delay
+    try:
+        import torch
+        torch.set_num_threads(1)
+        get_model()
+        print("[SafeSight] Model preloaded and single-thread execution configured.")
+    except Exception as e:
+        print(f"[SafeSight Warning] Startup model preload failed: {e}")
 
 
 @app.get("/")
@@ -240,6 +257,91 @@ def clear_incidents():
     return {"message": "Incident history cleared"}
 
 
+def process_video_sync(temp_path: str, filename: str) -> dict:
+    """Synchronous CPU-bound video processing executed in a threadpool to prevent blocking the async event loop."""
+    cap = cv2.VideoCapture(temp_path)
+    if not cap.isOpened():
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read this video. Try another MP4 file.",
+        )
+
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        target_samples = 25  # Check up to 25 evenly spaced frames to guarantee response within 5-10s
+        step = max(1, total_frames // target_samples) if total_frames > target_samples else 1
+
+        detector = get_model()
+        frame_idx = 0
+        frames_checked = 0
+        people_found = 0
+        new_incidents = []
+
+        while True:
+            ok, frame = cap.read()
+            if not ok or frames_checked >= target_samples:
+                break
+
+            if frame_idx % step == 0:
+                frames_checked += 1
+                height, width = frame.shape[:2]
+
+                # Demo restricted zone: rectangle in the middle-right of frame.
+                zone_x1, zone_y1 = int(width * 0.40), int(height * 0.20)
+                zone_x2, zone_y2 = int(width * 0.75), int(height * 0.85)
+
+                results = detector.predict(
+                    frame, classes=[0], conf=0.40, imgsz=320, verbose=False
+                )
+
+                for result in results:
+                    if result.boxes is None:
+                        continue
+
+                    for box in result.boxes:
+                        people_found += 1
+                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                        confidence = float(box.conf[0])
+
+                        # Ground position: bottom-center of bounding box
+                        person_x = (x1 + x2) // 2
+                        person_y = y2
+
+                        if (
+                            zone_x1 <= person_x <= zone_x2
+                            and zone_y1 <= person_y <= zone_y2
+                        ):
+                            incident = {
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                                "event": "Person detected in restricted zone",
+                                "zone": "Restricted Zone A",
+                                "confidence": round(confidence, 3),
+                                "source": filename or "uploaded video",
+                            }
+                            new_incidents.append(incident)
+
+            frame_idx += 1
+
+        if frames_checked == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No frames could be processed from this video.",
+            )
+
+        insert_incidents(new_incidents)
+
+        return {
+            "message": "Video analysis complete",
+            "frames_checked": frames_checked,
+            "person_detections": people_found,
+            "restricted_zone_events": len(new_incidents),
+            "incidents": new_incidents[:50],
+            "zone_definition": "Middle-right demo rectangle",
+        }
+    finally:
+        cap.release()
+
+
 @app.post("/api/detect-video")
 async def detect_video(file: UploadFile = File(...)):
     filename = (file.filename or "").lower()
@@ -251,7 +353,6 @@ async def detect_video(file: UploadFile = File(...)):
 
     suffix = os.path.splitext(filename)[1]
     temp_path = None
-    cap = None
 
     try:
         # Stream upload in 1 MB chunks to prevent buffering large videos into RAM.
@@ -279,93 +380,11 @@ async def detect_video(file: UploadFile = File(...)):
                 detail="The uploaded video is empty.",
             )
 
-        detector = get_model()
-        cap = cv2.VideoCapture(temp_path)
-
-        if not cap.isOpened():
-            raise HTTPException(
-                status_code=400,
-                detail="Could not read this video. Try another MP4 file.",
-            )
-
-        frame_number = 0
-        frames_checked = 0
-        people_found = 0
-        new_incidents = []
-        max_frames = 600
-
-        while frame_number < max_frames:
-            ok, frame = cap.read()
-            if not ok:
-                break
-
-            frame_number += 1
-
-            # Process every fifth frame to reduce CPU load.
-            if frame_number % 5 != 0:
-                continue
-
-            frames_checked += 1
-            height, width = frame.shape[:2]
-
-            # Demo restricted zone: rectangle in the middle-right of frame.
-            zone_x1, zone_y1 = int(width * 0.40), int(height * 0.20)
-            zone_x2, zone_y2 = int(width * 0.75), int(height * 0.85)
-
-            results = detector.predict(
-                frame, classes=[0], conf=0.40, imgsz=416, verbose=False
-            )
-
-            for result in results:
-                if result.boxes is None:
-                    continue
-
-                for box in result.boxes:
-                    people_found += 1
-                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                    confidence = float(box.conf[0])
-
-                    # Use the bottom-center of the person box as the
-                    # approximate ground position.
-                    person_x = (x1 + x2) // 2
-                    person_y = y2
-
-                    if (
-                        zone_x1 <= person_x <= zone_x2
-                        and zone_y1 <= person_y <= zone_y2
-                    ):
-                        incident = {
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "event": "Person detected in restricted zone",
-                            "zone": "Restricted Zone A",
-                            "confidence": round(confidence, 3),
-                            "source": file.filename or "uploaded video",
-                        }
-                        new_incidents.append(incident)
-
-        if frames_checked == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="No frames could be processed from this video.",
-            )
-
-        cap.release()
-        cap = None
-
-        insert_incidents(new_incidents)
-
-        return {
-            "message": "Video analysis complete",
-            "frames_checked": frames_checked,
-            "person_detections": people_found,
-            "restricted_zone_events": len(new_incidents),
-            "incidents": new_incidents[:50],
-            "zone_definition": "Middle-right demo rectangle",
-        }
+        # Offload CPU-heavy inference to a threadpool so the main asyncio event loop never blocks
+        result = await run_in_threadpool(process_video_sync, temp_path, file.filename or "video")
+        return result
 
     finally:
-        if cap is not None:
-            cap.release()
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
         await file.close()

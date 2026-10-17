@@ -62,13 +62,26 @@ function App() {
     const formData = new FormData();
     formData.append("file", file);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
+
     try {
       const response = await fetch(`${API}/api/detect-video`, {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
 
-      const data = await response.json();
+      let data: any;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(
+          `Server returned status ${response.status}. The video may have exceeded hosting processing limits.`
+        );
+      }
+
       if (!response.ok) {
         throw new Error(data.detail || "Video analysis failed");
       }
@@ -79,9 +92,16 @@ function App() {
       setMessage("Video analysis completed successfully.");
       await loadIncidents();
     } catch (error) {
-      setMessage(
-        error instanceof Error ? error.message : "Could not analyze video."
-      );
+      clearTimeout(timeoutId);
+      if (error instanceof DOMException && error.name === "AbortError") {
+        setMessage(
+          "Video analysis timed out. Try uploading a shorter video clip (under 15-20 seconds)."
+        );
+      } else {
+        setMessage(
+          error instanceof Error ? error.message : "Could not analyze video."
+        );
+      }
     } finally {
       setLoading(false);
       event.target.value = "";

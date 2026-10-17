@@ -177,15 +177,13 @@ if raw_origins:
         if cleaned and cleaned not in allowed_origins:
             allowed_origins.append(cleaned)
 
-allow_all = "*" in allowed_origins or os.getenv("ALLOW_ALL_CORS", "").lower() == "true"
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"] if allow_all else allowed_origins,
-    allow_origin_regex=None if allow_all else r"https:\/\/.*\.vercel\.app",
-    allow_credentials=not allow_all,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 model = None
@@ -224,10 +222,15 @@ def startup_event():
 
 @app.get("/")
 def home():
-    return {"message": "SafeSight AI backend is running"}
+    return {
+        "message": "SafeSight AI backend is running",
+        "health_endpoints": ["/api/health", "/health"],
+        "detect_endpoint": "/api/detect-video"
+    }
 
 
 @app.get("/api/health")
+@app.get("/health")
 def health():
     db_ok = True
     db_err = None
@@ -245,8 +248,13 @@ def health():
         "database": engine,
         "database_connected": db_ok,
         "database_error": db_err,
-        "version": "v1.3-mobile-ready",
+        "version": "v1.4-production",
         "model_loaded": bool(model is not None),
+        "endpoints": {
+            "health": ["/api/health", "/health"],
+            "incidents": "/api/incidents",
+            "detect_video": "/api/detect-video",
+        },
     }
 
 

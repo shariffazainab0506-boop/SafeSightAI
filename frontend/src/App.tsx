@@ -3,7 +3,9 @@ import "./App.css";
 
 const API =
   (import.meta.env.VITE_API_URL as string)?.replace(/\/$/, "") ||
-  "http://127.0.0.1:8000";
+  (import.meta.env.DEV
+    ? "http://127.0.0.1:8000"
+    : "https://safesightai-ifi9.onrender.com");
 
 type Incident = {
   id: number;
@@ -39,20 +41,37 @@ function App() {
   }
 
   useEffect(() => {
-    fetch(`${API}/api/health`)
-      .then((response) => {
-        if (!response.ok) throw new Error("Backend unavailable");
-        return response.json();
-      })
-      .then((data) => {
-        setBackend(data.status === "healthy" ? "Connected" : "Unavailable");
-        if (data.database) {
-          setDbEngine(data.database === "postgresql" ? "PostgreSQL" : "SQLite");
-        }
-      })
-      .catch(() => setBackend("Offline"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let isMounted = true;
 
+    function checkHealth() {
+      fetch(`${API}/api/health`)
+        .then((response) => {
+          if (!response.ok) throw new Error("Backend unavailable");
+          return response.json();
+        })
+        .then((data) => {
+          if (!isMounted) return;
+          setBackend(data.status === "healthy" ? "Connected" : "Unavailable");
+          if (data.database) {
+            setDbEngine(data.database === "postgresql" ? "PostgreSQL" : "SQLite");
+          }
+        })
+        .catch(() => {
+          if (!isMounted) return;
+          setBackend("Connecting...");
+          // Retry every 5 seconds to wake up free Render container if it was sleeping
+          timer = setTimeout(checkHealth, 5000);
+        });
+    }
+
+    checkHealth();
     loadIncidents();
+
+    return () => {
+      isMounted = false;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   async function handleFileSelect(event: React.ChangeEvent<HTMLInputElement>) {
@@ -100,6 +119,14 @@ function App() {
   }
 
   async function uploadAndAnalyze(file: File) {
+    if (backend === "Connecting..." || backend === "Checking...") {
+      setMessageType("info");
+      setMessage(
+        "Cloud backend is currently waking up from sleep mode (Render free tier). Please wait a few seconds until SYSTEM ONLINE appears before uploading."
+      );
+      return;
+    }
+
     setLoading(true);
     setMessageType("info");
     const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
@@ -153,6 +180,15 @@ function App() {
         setMessage(
           "Upload or analysis timed out. On mobile data, try a shorter or compressed video clip (under 25 MB) or connect to Wi-Fi."
         );
+      } else if (
+        error instanceof Error &&
+        (error.message.includes("Failed to fetch") ||
+          error.message.includes("NetworkError") ||
+          error.message.includes("Load failed"))
+      ) {
+        setMessage(
+          "Connection failed (Failed to fetch). This typically happens when the video file is too large for mobile upload, or the server is waking up from sleep. Please check that Backend Status shows Connected, use a video under 50 MB, and tap again."
+        );
       } else {
         setMessage(
           error instanceof Error ? error.message : "Could not analyze video."
@@ -185,8 +221,8 @@ function App() {
       <main className="content">
         <header className="topbar">
           <span className="breadcrumb">SAFETY INTELLIGENCE / Overview</span>
-          <span className="live">
-            ● {backend === "Connected" ? "SYSTEM ONLINE" : "CHECK SYSTEM"}
+          <span className={`live ${backend === "Connected" ? "" : "warning"}`}>
+            ● {backend === "Connected" ? "SYSTEM ONLINE" : backend === "Connecting..." ? "SERVER WAKING UP..." : "CHECK SYSTEM"}
           </span>
         </header>
 
